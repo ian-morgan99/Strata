@@ -24,6 +24,9 @@ constexpr size_t native_act_bytes_for(int64_t n) {
     const size_t q8k = (size_t) (n / 256) * 292, q81 = (size_t) (n / 32) * 36;
     return q8k > q81 ? q8k : q81;
 }
+/// The larger of two buffer sizes: the pool's activation buffers must also hold a qns layer's rotated two-plane int8
+/// activation, which is bigger than any quantized form above (qns.hpp).
+constexpr size_t native_act_bytes_max(size_t a, size_t b) { return a > b ? a : b; }
 #if defined(STRATA_HAVE_Q4S)
 /// The builds that run Qwen4 .strata experts on the pool (STRATA_HAVE_Q4S: the q4_lite shape of the CUDA / HIP / SYCL
 /// engines): a Q4S layer's activation is the FWHT-128-rotated input as float32, n * 4 bytes (2048 values: 8192).
@@ -32,18 +35,19 @@ constexpr size_t native_act_bytes_q4s(int64_t n) {
     return f32 > q ? f32 : q;
 }
 inline constexpr size_t kNativeActBytes =
-    native_act_bytes_q4s(strata::core::kCompiledGeometry.n_embd) > 4096 ? native_act_bytes_q4s(strata::core::kCompiledGeometry.n_embd) : 4096;
+    native_act_bytes_max(native_act_bytes_q4s(strata::core::kCompiledGeometry.n_embd) > 4096 ? native_act_bytes_q4s(strata::core::kCompiledGeometry.n_embd) : 4096, 16384);
 inline constexpr size_t kNativeHBytes =
-    native_act_bytes_q4s(strata::core::kCompiledGeometry.n_ff) > 1024 ? native_act_bytes_q4s(strata::core::kCompiledGeometry.n_ff) : 1024;
+    native_act_bytes_max(native_act_bytes_q4s(strata::core::kCompiledGeometry.n_ff) > 1024 ? native_act_bytes_q4s(strata::core::kCompiledGeometry.n_ff) : 1024, 4096);
 #else
 /// Bytes of the largest quantized activation any native layer uses (2560 values as Q8_K: 10 x 292); never below the
-/// 4096 of the Flash-Next engine, and it grows with the compiled hidden size (4096 values need 4672).
+/// 4096 of the Flash-Next engine, and it grows with the compiled hidden size (4096 values need 4672).  A qns layer's
+/// rotated two-plane int8 activation is larger still, so this build floors at 16384 (qns.hpp).
 inline constexpr size_t kNativeActBytes =
-    native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) > 4096 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) : 4096;
+    native_act_bytes_max(native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) > 4096 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) : 4096, 16384);
 /// Bytes of the largest quantized down activation (640 values as Q8_0: 20 x 34, or Q8_K 3 x 292); never below 1024,
-/// and it grows with the compiled expert width (1024 values as Q8_K need 1168).
+/// and it grows with the compiled expert width (1024 values as Q8_K need 1168).  qns floors this at 4096 (qns.hpp).
 inline constexpr size_t kNativeHBytes =
-    native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) > 1024 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) : 1024;
+    native_act_bytes_max(native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) > 1024 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) : 1024, 4096);
 #endif
 
 /// Arithmetic fixed for one pool batch. WindowInvariant preserves the legacy singleton result at every width.
@@ -73,6 +77,9 @@ struct NativeFmt {
 };
 constexpr int kNvfp4Type = 40;
 constexpr size_t kNvfp4Tail = 16;
+/// qns (qns.hpp): Qwen Next S trellis experts, one self-describing blob per expert (iq_pack.py QNS_TYPE). Not a ggml
+/// type: the pack's gu_type/d_type carry this id so no ggml dot product is ever asked for these blobs.
+constexpr int kQnsType = 250;
 
 /// Whether this build has the ggml-cpu path.
 bool native_experts_available() noexcept;

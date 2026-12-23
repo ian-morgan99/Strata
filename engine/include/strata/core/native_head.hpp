@@ -40,6 +40,9 @@ public:
     int device() const { return device_; }
     /// Bytes of one vocabulary row.
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
+    /// type() == kQnsDenseType (the head as trellis from --qns-dense-gguf): its row scales and T bits per step.
+    const float* qns_scales() const { return qns_scales_; }
+    int qns_bits() const { return qns_bits_; }
     /// Exact 2-stage bit-plane LM head handle (Q8_0 / Q6_K on sm_80+; nullptr if unavailable or disabled).
     strata::kernels::BitplaneHeadHandle* bitplane() const { return bitplane_; }
     /// Monotonic generation incremented each time `bitplane_` is allocated or destroyed; lets callers invalidate captured graphs.
@@ -64,6 +67,8 @@ private:
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;
+    float* qns_scales_ = nullptr;
+    int qns_bits_ = 0;
 #ifdef STRATA_RTX30_CUDA
     mutable strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
 #else  // not STRATA_RTX30_CUDA: the base text

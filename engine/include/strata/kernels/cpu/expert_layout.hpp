@@ -32,6 +32,15 @@ struct ExpertLayout {
     /// and up in shard 3 (native_experts.txt v4, the `gate,up,down` shard column).
     std::vector<std::string> gguf_file;
     int version = 0;                      ///< native_experts.txt's header version (0 = none given)
+    /// qns packs (qns_offsets.bin): each expert's blob has its own size, so the arena is compact and a blob's offset
+    /// is this table's, n_layers x (n_expert + 1) with each layer's end last.  `bytes` stays the layer's largest blob:
+    /// the VRAM slot and the copy size.  A copy of `bytes` may run into the next blob; `total` ends with max_blob of
+    /// slack so it never runs past the arena.
+    std::vector<uint64_t> qns_off;
+    /// qns packs (qns_rotation.bin): the experts' input rotations, signs[2560], Q[5][5] (2560 = 512 x 5), signs[640],
+    /// Q[5][5] (640 = 128 x 5).
+    std::vector<float> qns_rotation;
+    bool qns() const { return !qns_off.empty(); }
 #if defined(STRATA_HAVE_Q4S)
     bool sk = false;                      ///< v6: per-expert Q4S (.strata Section 4) slabs with 256-B header
     std::vector<strata::core::Q4sExpertMeta> q4s_meta;  ///< n_layers * n_expert entries when sk == true
@@ -50,9 +59,14 @@ struct ExpertLayout {
         return native ? offset[(size_t) layer] : (uint64_t) layer * (uint64_t) n_expert * (uint64_t) BLOB;
     }
     uint64_t blob_offset(int64_t layer, int64_t expert) const {
+        if (qns()) return qns_off[(size_t) (layer * (n_expert + 1) + expert)];
         if (sk && layer >= 0 && layer < n_layers && expert >= 0 && expert < n_expert)
             return eoff[(size_t) layer * (size_t) n_expert + (size_t) expert];
         return layer_offset(layer) + (uint64_t) expert * blob_bytes(layer);
+    }
+    /// One expert's own blob: a qns blob's size (its VRAM slot is sized to it), else the layer's/expert's.
+    uint64_t expert_bytes(int64_t layer, int64_t expert) const {
+        return qns() ? blob_offset(layer, expert + 1) - blob_offset(layer, expert) : blob_bytes(layer, expert);
     }
     const strata::core::Q4sExpertMeta* q4s_meta_of(int64_t layer, int64_t expert) const {
         if (!sk || layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return nullptr;
@@ -67,7 +81,12 @@ struct ExpertLayout {
         return native ? offset[(size_t) layer] : (uint64_t) layer * (uint64_t) n_expert * (uint64_t) BLOB;
     }
     uint64_t blob_offset(int64_t layer, int64_t expert) const {
+        if (qns()) return qns_off[(size_t) (layer * (n_expert + 1) + expert)];
         return layer_offset(layer) + (uint64_t) expert * blob_bytes(layer);
+    }
+    /// One expert's own blob: a qns blob's size (its VRAM slot is sized to it), else the layer's.
+    uint64_t expert_bytes(int64_t layer, int64_t expert) const {
+        return qns() ? blob_offset(layer, expert + 1) - blob_offset(layer, expert) : blob_bytes(layer);
     }
 #endif
 };
@@ -148,10 +167,10 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
 /// v6 = per-expert Q4S (.strata Section 4) slabs (`sk <layer> <expert> <gu_code> <dn_code> <dn_off> <body_bytes> [sxd_off]`),
 /// read only by the builds that compile the Qwen4 .strata route (STRATA_HAVE_Q4S); every other build reads up to v5, as before.
 #endif
-#if defined(STRATA_HAVE_Q4S)
-inline constexpr int kExpertLayoutVersion = 6;
-#else
-inline constexpr int kExpertLayoutVersion = 5;
-#endif
+/// v7 = qns layers (`kQnsType kQnsType offset max_blob payload_off 0 0`) with qns_offsets.bin and qns_rotation.bin beside
+/// the table (Qwen Next S trellis experts, qns.hpp).  It is v7, not v6: upstream gave v6 to the Q4S (sk) layout above, so
+/// a qns pack takes the next free version.  A pack written by strata-qns.patch on 0.1.43 marked it v5/v6 and is refused
+/// with a note to repack.
+inline constexpr int kExpertLayoutVersion = 7;
 
 }  // namespace strata::kernels::cpu
