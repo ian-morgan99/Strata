@@ -65,6 +65,7 @@
 #else
 #include "strata/kernels/iq_kernels.hpp"
 #endif
+#include "strata/kernels/qns_cuda.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -1768,13 +1769,25 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 std::max<uint64_t>(
                     strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
                     strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)),
-                q4s_any ? (uint64_t) strata::kernels::q4s_expert_scratch_bytes((int64_t) (T * K), g.n_ff) : 0ull));
+                std::max<uint64_t>(
+                    q4s_any ? (uint64_t) strata::kernels::q4s_expert_scratch_bytes((int64_t) (T * K), g.n_ff) : 0ull,
+                    strata::kernels::cpu::expert_layout().qns() ? strata::kernels::qns_grouped_scratch_bytes((int64_t) (T * K)) : 0ull)));
 #else
             nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
             hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
                 strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
-                strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
+                std::max<uint64_t>(
+                    strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff),
+                    strata::kernels::cpu::expert_layout().qns() ? strata::kernels::qns_grouped_scratch_bytes((int64_t) (T * K)) : 0ull)));
 #endif
+            if (strata::kernels::cpu::expert_layout().qns())
+                qns_xq_ = b.take<uint8_t>(T * strata::kernels::qns_act_bytes());   // a qns pack's rotated two-plane activations
+        }
+        // a trellis backbone (--qns-dense-gguf): the 2560-wide layer input and the 6144-wide output-projection input,
+        // read by the dense and head paths regardless of head_union, so they are not under that guard.
+        if (strata::kernels::cpu::expert_layout().qns()) {
+            qns_xd_ = b.take<uint8_t>(T * strata::kernels::qns_dense_act_bytes(2560));
+            qns_od_ = b.take<uint8_t>(T * strata::kernels::qns_dense_act_bytes(6144));
         }
         head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
         if (!head_union) {
@@ -2989,6 +3002,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             il_ready = false;
         };
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
+            if (w->native_type == kQnsDenseType) {   // trellis rows read the rotated input quantized beside xq_
+                strata::kernels::qns_dense_gemv((const uint32_t*) w->native_data, w->qns_scales, n_out, n_in, w->qns_bits,
+                                                n_in == (int) N ? qns_xd_ : qns_od_, n, out, cs);
+                return;
+            }
             if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
                 if (!il_ready && n >= 2) {   // one column reads the plain q8_1 blocks
                     strata::kernels::native_q8_1_interleave(xq_, xil_, n_in, n, cs);
@@ -3069,6 +3087,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
+                if (wqkv->native_type == kQnsDenseType) strata::kernels::qns_dense_quant(xm, n, (int) N, nullptr, qns_xd_, cs);
                 bool gdn_qkvz_fused = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
                 if (n > 16 && n <= 32 && wqkv->native_type == 8 && wg->native_type == 8) {
@@ -3134,15 +3153,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
                     // conv / recurrence that wait for it start sooner (z is read only after the recurrence)
-                    const bool g_il = g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wg->native_type, n, (int) ZV);
+                    const bool g_qns = wg->native_type == kQnsDenseType;   // trellis rows read qns_xd_, written above
+                    const bool g_il = !g_qns && g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wg->native_type, n, (int) ZV);
                     if (g_il && !il_ready && n >= 2) {
                         strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
                         il_ready = true;
                     }
                     if (!branch(pfork_, cs, side2_, "fork")) return false;
                     mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
-                    if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
-                                                              (int) N, (int) ZV, n, side2_);
+                    if (g_qns) strata::kernels::qns_dense_gemv((const uint32_t*) wg->native_data, wg->qns_scales, (int) ZV, (int) N,
+                                                               wg->qns_bits, qns_xd_, n, z_ + (size_t) tb * ZV, side2_);
+                    else if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
+                                                                   (int) N, (int) ZV, n, side2_);
                     else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the gate projection's branch could not join"; return false; }
                 }
@@ -3157,8 +3179,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                  (int) HV, n, df_side_[0]);
                     if (!gdn_qkvz_fused && !gdn_can_fuse_qkvz) {
                         fork(1);
-                        native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
-                                    df_side_[1]);
+                        if (wg->native_type == kQnsDenseType)   // trellis rows read qns_xd_, quantized above
+                            strata::kernels::qns_dense_gemv((const uint32_t*) wg->native_data, wg->qns_scales, (int) ZV, (int) N,
+                                                            wg->qns_bits, qns_xd_, n, z_ + (size_t) tb * ZV, df_side_[1]);
+                        else
+                            native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
+                                        df_side_[1]);
                     }
                 }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
@@ -3452,6 +3478,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // fallback batch paths pass no q8_1 destination (#1139) and quantize here as without QFUSE.
                 if (!(batch_rec_ ? gdn_q_done : gdn_qfuse)) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
+                if (wout->native_type == kQnsDenseType)   // the engine's GDN output is a column permutation of the checkpoint's
+                    strata::kernels::qns_dense_quant(y_ + (size_t) tb * ZV, n, (int) ZV, wout->qns_perm, qns_od_, cs);
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
@@ -3523,6 +3551,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }();
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
                 if (!q8_attn) quant_in(xm, (int) N);
+                if (wq->native_type == kQnsDenseType) strata::kernels::qns_dense_quant(xm, n, (int) N, nullptr, qns_xd_, cs);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
 #ifdef STRATA_WITH_LOOP
@@ -3615,9 +3644,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     if (!qsa_can_fuse_qkv || !qsa_qkv_fused) {
                         fork(0);
-                        if (!qsa_qkv_fused)
-                            native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
-                                        (int) (NH * 2 * HD), n, df_side_[0]);
+                        if (!qsa_qkv_fused) {
+                            if (wq->native_type == kQnsDenseType)   // trellis rows read qns_xd_, quantized above
+                                strata::kernels::qns_dense_gemv((const uint32_t*) wq->native_data, wq->qns_scales, (int) (NH * 2 * HD),
+                                                                (int) N, wq->qns_bits, qns_xd_, n, qfull_ + tb * NH * 2 * HD, df_side_[0]);
+                            else
+                                native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
+                                            (int) (NH * 2 * HD), n, df_side_[0]);
+                        }
                         copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
                                           df_side_[0]);
                         norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
@@ -4020,11 +4054,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // the attention's queries: the projection (mm on cs, which may read F4's interleaved copy; on a branch
                 // F4's kernel too, its copy written on cs before the fork - bitwise the same), the q/gate
                 // split with norm and RoPE, the rotation
-                const bool q_il = side_proj && g_mmvq_il() &&
+                const bool q_il = side_proj && g_mmvq_il() && wq->native_type != kQnsDenseType &&
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                 auto q_chain = [&](cudaStream_t ns) -> bool {
                     if (!qsa_qkv_fused) {
                         if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                        else if (wq->native_type == kQnsDenseType)   // trellis rows read qns_xd_ (written on cs before the fork)
+                            strata::kernels::qns_dense_gemv((const uint32_t*) wq->native_data, wq->qns_scales, (int) (NH * 2 * HD),
+                                                            (int) N, wq->qns_bits, qns_xd_, n, qfull_ + tb * NH * 2 * HD, ns);
                         else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
                                                                        qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
                         else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -4562,6 +4599,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 14, grp);
                 if (gate_quantized) il_ready = false;
                 else if (!qsa_gated_q8_done && !qsa_fused_gq) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                if (wo->native_type == kQnsDenseType)   // the trellis output projection reads its own rotated two-plane input
+                    strata::kernels::qns_dense_quant(attn32_ + tb * NH * HD, n, (int) (NH * HD), nullptr, qns_od_, cs);
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)
@@ -5077,6 +5116,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } else if (!qdedup && !q8_ffn) {
                 quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             }
+            // qns experts read their own rotated two-plane activation (the q8_1 image above still feeds the shared expert)
+            if (strata::kernels::cpu::expert_layout().qns())
+                strata::kernels::qns_quant_act(xm, n, qns_xq_ + (size_t) tb * strata::kernels::qns_act_bytes(), cs);
         } else
             quantize_q8_0_scaled(xm, hit_xq_ + (size_t) tb * (N / 32) * 34, hit_xs_ + (size_t) tb * (N / 32), (int64_t) n * N, cs);
         stamp(l, 18, grp);
@@ -5135,7 +5177,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
                            bool vram) {
-            if (lay.native) {
+            if (lay.qns()) {   // a qns pack: one trellis kernel for every group size, reading its own rotated two-plane input
+                strata::kernels::qns_expert_grouped(gp, gs, gn, p_dst, p_tok, cap, cap,
+                                                    qns_xq_ + (size_t) tb * strata::kernels::qns_act_bytes(), hit_scratch_,
+                                                    dst_buf, cs, gy);
+            } else if (lay.native) {
                 auto launch_native = [&](const NativeExpertLayout& L) {
                     const auto* x = nat_xq_ + (size_t) tb * (N / 32) * 36;
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
@@ -5328,10 +5374,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: PCIe fetch overlap branch could not fork";
                     return false;
                 }
-                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, pcie_cs_, p_dst2,
-                            pcie_fetch_ctas);
-                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), pcie_cs_,
-                            p_dst2);
+                // a qns pack's blobs differ in size (each copies its own bytes), so it takes the per-blob copy kernel and
+                // skips adapt-fetch (which assumes one fixed blob size).  Its pointers are rebased without dst2 overrides.
+                if (lay.qns()) {
+                    fetch_qns_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, pcie_cs_);
+                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), pcie_cs_);
+                } else {
+                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, pcie_cs_, p_dst2,
+                                pcie_fetch_ctas);
+                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), pcie_cs_,
+                                p_dst2);
+                }
                 note_prio_tail(pcie_cs_, 1);
                 if (cudaEventRecord(pcie_join_, pcie_cs_) != cudaSuccess) {
                     err = "verify: PCIe fetch overlap branch could not join";
@@ -5739,7 +5792,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             }
         }
-        if (head_ != nullptr && head_->loaded()) {
+        if (head_ != nullptr && head_->loaded() && head_->type() == kQnsDenseType) {   // the head as trellis
+            strata::kernels::qns_dense_quant(head_mixed_, T, (int) N, nullptr, qns_xd_, cs);
+            strata::kernels::qns_dense_gemv((const uint32_t*) head_->weights(), head_->qns_scales(), (int) n_vocab_, (int) N,
+                                            head_->qns_bits(), qns_xd_, T, head_logits_, cs);
+        } else if (head_ != nullptr && head_->loaded()) {
             try {
                 if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_ + xq_off, (int) N, HT, cs);
                 if (!single_pass_head) {

@@ -16,6 +16,7 @@
 #include "strata/kernels/cpu/row_prefetch.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
+#include "strata/kernels/cpu/qns.hpp"
 
 // The weight types' dot products, the activation quantizers and the row geometry: the Strata quant layer (STRATA_OWN_CPU_QUANT, the default build, no
 // ggml-cpu in the pool) or, as before, ggml-cpu's type traits (pool_quant.hpp).
@@ -387,6 +388,20 @@ bool kq512_ok(int type, bool direct) {
 }  // namespace
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
+    if (gu_type == kQnsType || d_type == kQnsType) {   // Qwen Next S trellis experts (qns.hpp); blob size per layer
+        static_assert(qns::kActBytes <= kNativeActBytes && qns::kHBytes <= kNativeHBytes, "qns activations fit the pool");
+        if (gu_type != d_type || n_embd != 2560 || n_ff != 640) {
+            err = "native experts: a qns layer is qns gate/up and down at 2560 x 640";
+            return false;
+        }
+        f = NativeFmt{};
+        f.gu_type = f.d_type = f.gu_act = f.d_act = kQnsType;
+        f.n_embd = n_embd;
+        f.n_ff = n_ff;
+        f.act_bytes = qns::kActBytes;
+        f.h_bytes = qns::kHBytes;
+        return true;
+    }
     init_once();
 #if defined(STRATA_HAVE_Q4S)
     // Q4S (.strata v1.1/v1.2 per-expert S_K + FWHT-128 float activations): synthetic type id kNativeTypeQ4s (150),
@@ -601,6 +616,9 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         return;
     }
 #endif
+#if defined(__x86_64__) || defined(_M_X64)
+    if (f.gu_type == kQnsType) { qns::quant_act(x, dst); return; }   // qns_avx2.cpp: x86 only
+#endif
     if (f.had_gu) {   // Hadamard-folded gate/up: quantize H (s * x), never x itself (hadamard.hpp)
         thread_local std::vector<float> tmp;
         tmp.assign(x, x + f.n_embd);
@@ -626,6 +644,9 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
         return;
     }
 #endif
+#if defined(__x86_64__) || defined(_M_X64)
+    if (f.d_type == kQnsType) { qns::quant_h(h, dst); return; }   // qns_avx2.cpp: x86 only
+#endif
     if (f.had_d) {
         thread_local std::vector<float> tmp;
         tmp.assign(h, h + f.n_ff);
@@ -644,6 +665,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 }
 
 int native_gu_mt_min(int gu_type) {
+    if (gu_type == kQnsType) return 1;   // one kernel for every group size: a token's rows never depend on the drafting
     // #152: from how many tokens the multi-token kernels run (ggml's vec_dot below that).  The default 2 is the
     // measured-fastest rule, but a token's expert rows then round differently alone than in a group, so greedy output
     // can depend on how many drafts a verify window held.  STRATA_IQ_MT_MIN=1 (opt-in, 0.1.30) uses the multi-token
@@ -672,6 +694,9 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         q4s_gu_rows(f, hdr, blob + strata::core::kQ4sHeaderBytes, act, nt, ff, r0, r1);
         return;
     }
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+    if (f.gu_type == kQnsType) { qns::gu_rows(blob, act, nt, ff, r0, r1); return; }   // qns_avx2.cpp: x86 only
 #endif
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
@@ -933,6 +958,9 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         q4s_down_rows(f, hdr, blob + strata::core::kQ4sHeaderBytes, hq, nt, out, r0, r1);
         return;
     }
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+    if (f.d_type == kQnsType) { qns::down_rows(blob, hq, nt, out, r0, r1); return; }   // qns_avx2.cpp: x86 only
 #endif
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.

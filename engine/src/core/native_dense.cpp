@@ -2,6 +2,7 @@
 #include "strata/core/dense_arena.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/run_manifest.hpp"
+#include "strata/kernels/qns_cuda.hpp"
 #include <cstdlib>
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -227,7 +228,19 @@ struct Pending {
     void* packed_ptr;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
     bool inplace_packed = false;
+    DevicePtr qns_scales, qns_perm;   // kQnsDenseType
 };
+std::string g_qns_dense;
+DevicePtr upload(const strata::GgufFile& gguf, const strata::TensorInfo& t, std::string& err) {
+    const uint64_t bytes = strata::tensor_payload_bytes(t);
+    if (bytes == 0) { err = "native dense: " + t.name + " has no readable payload"; return {}; }
+    void* allocation = nullptr;
+    cudaError_t status = cudaMalloc(&allocation, bytes);
+    DevicePtr data(allocation);
+    if (status == cudaSuccess) status = cudaMemcpy(data.get(), gguf.tensor_data(t), bytes, cudaMemcpyHostToDevice);
+    if (status != cudaSuccess) { err = "native dense upload " + t.name + ": " + cudaGetErrorString(status); return {}; }
+    return data;
+}
 }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
@@ -248,6 +261,8 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
 }
 
 void NativeDense::set_layer_range(int lb, int le) { g_layer_lb = lb; g_layer_le = le; }
+void NativeDense::set_qns_dense(const std::string& path) { g_qns_dense = path; }
+const std::string& NativeDense::qns_dense() { return g_qns_dense; }
 // The byte walk `load` does for the layers [lb, le), without the allocations: the same filters in the same order,
 // reading the GGUF headers and the canonical table without loading weights. A later stage's projections are not
 // on the card when the split search prices that stage. Match the arena plan when enabled, otherwise keep the
@@ -392,6 +407,17 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         std::vector<Pending> pending;
         std::set<std::string> seen;
         int max_in = 0;
+        std::unique_ptr<strata::GgufFile> qns;   // --qns-dense-gguf: backbone matrices served as trellis
+        int qns_bits = 0;
+        if (!g_qns_dense.empty()) {
+            qns = std::make_unique<strata::GgufFile>(g_qns_dense);
+            const strata::MetaValue* bits = qns->get("qns.dense_bits");
+            const strata::TensorInfo* signs = qns->find("qns.rot_signs_6144");
+            const strata::TensorInfo* q = qns->find("qns.rot_q_6144");
+            if (!bits || !signs || !q) { err = "native dense: " + g_qns_dense + " is not a qns backbone GGUF"; return false; }
+            qns_bits = (int) bits->u;
+            strata::kernels::qns_cuda_set_rotation_6144((const float*) qns->tensor_data(*signs), (const float*) qns->tensor_data(*q));
+        }
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
         size_t hc_q8_count = 0;
         std::vector<uint64_t> per_layer;
@@ -588,6 +614,25 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
+                if (const strata::TensorInfo* words = qns ? qns->find(tensor.name + ".qns_words") : nullptr) {
+                    const strata::TensorInfo* scales = qns->find(tensor.name + ".qns_scales");
+                    const strata::TensorInfo* perm = qns->find(tensor.name + ".qns_perm");
+                    if (!scales || scales->shape[0] != (uint64_t) ref.ne1 || (perm && perm->shape[0] != (uint64_t) ref.ne0)) {
+                        err = "native dense: " + tensor.name + " in " + g_qns_dense + " does not match the model"; return false;
+                    }
+                    DevicePtr w = upload(*qns, *words, err), sc = upload(*qns, *scales, err);
+                    DevicePtr pm = perm ? upload(*qns, *perm, err) : DevicePtr();
+                    if (!w || !sc || (perm && !pm)) return false;
+                    const uint64_t qbytes = strata::tensor_payload_bytes(*words) + strata::tensor_payload_bytes(*scales) +
+                                            (perm ? strata::tensor_payload_bytes(*perm) : 0);
+                    total += qbytes;
+                    allocated += alloc_bytes(qbytes);
+                    // the trellis words are the projection's native_data; scales and the optional gather ride in the
+                    // qns fields.  data_ptr is the words pointer so upstream's publish loop releases it into weights_.
+                    pending.push_back(Pending{&ref, kQnsDenseType, qbytes, w.get(), std::move(w), nullptr, DevicePtr(),
+                                             false, std::move(sc), std::move(pm)});
+                    continue;
+                }
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
                 const bool do_inplace = tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
@@ -684,7 +729,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
                     if (packed_ptr) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                 }
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, data_ptr, std::move(data), packed_ptr, std::move(packed), do_inplace});
+                pending.push_back(Pending{&ref, (int) tensor.type, bytes, data_ptr, std::move(data), packed_ptr,
+                                         std::move(packed), do_inplace, {}, {}});
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");
@@ -827,6 +873,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             item.ref->native_type = item.type;
             item.ref->native_bytes = item.bytes;
             item.ref->native_q8_1 = scratch.get();
+            if (item.type == kQnsDenseType) {
+                item.ref->qns_scales = (const float*) item.qns_scales.get();
+                item.ref->qns_perm = (const int32_t*) item.qns_perm.get();
+                item.ref->qns_bits = qns_bits;
+                weights_.push_back(item.qns_scales.release());
+                if (item.qns_perm) weights_.push_back(item.qns_perm.release());
+            }
             if (item.inplace_packed) {
                 strata::kernels::native_q8_0_packed_register(item.data_ptr, item.data_ptr, (int) item.ref->ne0,
                                                              (int) item.ref->ne1);
